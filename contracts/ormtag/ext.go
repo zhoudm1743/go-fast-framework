@@ -13,7 +13,8 @@ import (
 //   - index:<完整选项>             → IndexOptions（原文存储，覆盖 orm index token 同维度）
 //   - autoIncrementIncrement:N     → AutoIncrementIncrement（int64，非法值报错）
 //   - migration:false              → IgnoreMigration=true（读写但不参与建表）
-//   - timePrecision:milli|nano     → TimePrecision（原文存储，消费方校验 milli/nano）
+//   - timePrecision:milli|nano     → TimePrecision（原文存储，消费方校验 milli|nano；
+//     gormdriver patch AutoCreateTime/AutoUpdateTime，xormdriver 由写路径托管填充）
 //   - perm:create|update           → PermCreateOnly / PermUpdateOnly（逗号分隔可同时声明）
 //
 // 未知 ext key 不报错（留给驱动侧 Warn 日志，文档 11.16）。

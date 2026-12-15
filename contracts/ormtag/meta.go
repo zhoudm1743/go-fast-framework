@@ -89,7 +89,7 @@ type ExtMeta struct {
 	IndexOptions           string // index:<完整选项> 原文（覆盖 orm index token 的同维度语义）
 	AutoIncrementIncrement int64  // autoIncrementIncrement:N：自增步长（MySQL）
 	IgnoreMigration        bool   // migration:false：读写但不参与建表
-	TimePrecision          string // timePrecision:milli|nano：created/updated 精度
+	TimePrecision          string // timePrecision:milli|nano：created/updated 精度（gorm patch AutoCreateTime；xorm 写路径托管填充）
 	PermCreateOnly         bool   // perm:create：仅 Create 写入
 	PermUpdateOnly         bool   // perm:update：仅 Update 写入
 

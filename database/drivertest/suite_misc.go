@@ -733,18 +733,15 @@ func suiteOrmTag(t *testing.T, f Factory) {
 		}
 	})
 
-	t.Run("timePrecision milli（差异固化）", func(t *testing.T) {
+	t.Run("timePrecision milli（双驱动一致）", func(t *testing.T) {
 		e := &SuiteExt{Title: "milli", Age: 1, OrgID: "o3", DevID: "d3"}
 		mustCreate(t, q, e)
 		var got SuiteExt
 		mustTake(t, q, &got, e.ID)
-		// gorm 填 unix 毫秒（>1e12）；xorm created 恒为秒（1e9~1e10）——差异固化
-		if isXorm {
-			if got.MilliCreated < 1_000_000_000 || got.MilliCreated > 10_000_000_000 {
-				t.Fatalf("xorm 侧 created 应为 unix 秒（差异固化），实际 %d", got.MilliCreated)
-			}
-		} else if got.MilliCreated < 1_000_000_000_000 {
-			t.Fatalf("gorm 侧 milli 精度应填 unix 毫秒，实际 %d", got.MilliCreated)
+		// 双驱动统一填 unix 毫秒（gorm AutoCreateTime patch；xorm 框架写路径
+		// 托管填充，auto_time.go）——曾经的 xorm 秒级降级差异已消除
+		if got.MilliCreated < 1_000_000_000_000 {
+			t.Fatalf("milli 精度应填 unix 毫秒（双驱动一致），实际 %d", got.MilliCreated)
 		}
 	})
 
