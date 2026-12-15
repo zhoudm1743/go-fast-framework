@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -11,11 +12,18 @@ import (
 type MockQueue struct {
 	mu sync.Mutex
 
-	JobFunc   func(job contracts.QueueJob, args []contracts.QueueArg) contracts.QueuePending
-	ChainFunc func(jobs []contracts.QueueChain) contracts.QueuePending
+	JobFunc       func(job contracts.QueueJob, args []contracts.QueueArg) contracts.QueuePending
+	ChainFunc     func(jobs []contracts.QueueChain) contracts.QueuePending
+	PublishFunc   func(ctx context.Context, msg contracts.RawMessage) error
+	SubscribeFunc func(topic string, h contracts.MessageHandler, cfg contracts.SubscribeConfig)
+	RunFunc       func(ctx context.Context) error
+	CloseFunc     func(ctx context.Context) error
+	StatsFunc     func() contracts.MessageStats
 
 	// Jobs 记录所有派发过的任务。
 	Jobs []MockQueueJob
+	// Messages 记录所有 Publish 的消息。
+	Messages []contracts.RawMessage
 }
 
 // MockQueueJob 记录一次任务派发。
@@ -54,7 +62,7 @@ type mockQueuePending struct {
 	retry      int
 }
 
-func (p *mockQueuePending) OnQueue(queue string) contracts.QueuePending { return p }
+func (p *mockQueuePending) OnQueue(queue string) contracts.QueuePending           { return p }
 func (p *mockQueuePending) OnConnection(connection string) contracts.QueuePending { return p }
 func (p *mockQueuePending) Delay(delay time.Time) contracts.QueuePending {
 	p.delay = delay
@@ -66,3 +74,51 @@ func (p *mockQueuePending) Retry(times int) contracts.QueuePending {
 }
 func (p *mockQueuePending) Dispatch() error     { p.dispatched = true; return nil }
 func (p *mockQueuePending) DispatchSync() error { p.dispatched = true; return nil }
+
+func (m *MockQueue) Publish(ctx context.Context, msg contracts.RawMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.PublishFunc != nil {
+		return m.PublishFunc(ctx, msg)
+	}
+	m.Messages = append(m.Messages, msg)
+	return nil
+}
+
+func (m *MockQueue) Subscribe(topic string, h contracts.MessageHandler, opts ...contracts.SubOption) {
+	if m.SubscribeFunc != nil {
+		var cfg contracts.SubscribeConfig
+		for _, o := range opts {
+			o(&cfg)
+		}
+		m.SubscribeFunc(topic, h, cfg)
+	}
+}
+
+func (m *MockQueue) Run(ctx context.Context) error {
+	if m.RunFunc != nil {
+		return m.RunFunc(ctx)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (m *MockQueue) Close(ctx context.Context) error {
+	if m.CloseFunc != nil {
+		return m.CloseFunc(ctx)
+	}
+	return nil
+}
+
+func (m *MockQueue) Stats() contracts.MessageStats {
+	if m.StatsFunc != nil {
+		return m.StatsFunc()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return contracts.MessageStats{
+		PrimaryUp:     true,
+		FallbackDepth: map[string]int{},
+		Published:     uint64(len(m.Messages)),
+	}
+}

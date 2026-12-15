@@ -72,13 +72,21 @@ type RabbitMQDriver struct {
 	declared  sync.Map
 	consumers []amqpChannel
 
-	ctx           context.Context
-	cancel        context.CancelFunc
-	consumeCtx    context.Context
-	cancelConsume context.CancelFunc
-	wg            sync.WaitGroup
-	consumeWg     sync.WaitGroup
-	scheduler     *driverkit.Scheduler
+	ctx            context.Context
+	cancel         context.CancelFunc
+	consumeCtx     context.Context
+	cancelConsume  context.CancelFunc
+	wg             sync.WaitGroup
+	consumeWg      sync.WaitGroup
+	scheduler      *driverkit.Scheduler
+	ps             *driverkit.PubSubRunner
+	psMu           sync.Mutex
+	psCtx          context.Context
+	psCancel       context.CancelFunc
+	psSched        *driverkit.RawScheduler
+	startedTopics  sync.Map
+	pubSubChMu     sync.Mutex
+	pubSubChannels []amqpChannel
 
 	mu      sync.Mutex
 	stopped bool
@@ -208,6 +216,7 @@ func newWithDeps(log contracts.Log, cfg Config, dial dialFunc) (*RabbitMQDriver,
 		defer r.wg.Done()
 		r.scheduler.Run()
 	}()
+	r.initPubSub()
 	return r, nil
 }
 
@@ -377,6 +386,9 @@ func (r *RabbitMQDriver) Stop() {
 	r.stopped = true
 	r.mu.Unlock()
 
+	if r.ps != nil {
+		_ = r.ps.Close(context.Background())
+	}
 	r.cancelConsume()
 	drained := make(chan struct{})
 	go func() {
@@ -390,5 +402,8 @@ func (r *RabbitMQDriver) Stop() {
 
 	r.cancel()
 	_ = r.conn.CloseDeadline(time.Now().Add(2 * time.Second))
+	r.pubSubChMu.Lock()
+	r.pubSubChannels = nil
+	r.pubSubChMu.Unlock()
 	r.wg.Wait()
 }

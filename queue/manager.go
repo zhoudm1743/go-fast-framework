@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zhoudm1743/go-fast-framework/contracts"
+	"github.com/zhoudm1743/go-fast-framework/queue/internal/driverkit"
 )
 
 const defaultQueueSize = 1024 // 有界队列缓冲上限
@@ -27,14 +28,18 @@ func WithWorkers(n int) Option {
 
 // manager 队列管理器（同步驱动 + 有界 worker 池）。
 type manager struct {
-	log     contracts.Log
-	tracer  contracts.RadarTracer // radar 挂载的执行追踪（可选，nil 时无埋点）
-	workers int
-	jobCh   chan *pendingTask
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	stopped bool
+	log       contracts.Log
+	tracer    contracts.RadarTracer // radar 挂载的执行追踪（可选，nil 时无埋点）
+	workers   int
+	jobCh     chan *pendingTask
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+	stopped   bool
+	ps        *driverkit.PubSubRunner
+	msgCh     chan contracts.RawMessage
+	msgSched  *driverkit.RawScheduler
+	runCancel context.CancelFunc
 }
 
 // SetTracer 挂载任务执行追踪（radar 可观测性扩展点，鸭子类型挂载）。
@@ -53,12 +58,19 @@ func (m *manager) getTracer() contracts.RadarTracer {
 
 // New 创建队列管理器；log 用于输出任务失败/重试日志，不能为 nil。
 func New(log contracts.Log, opts ...Option) contracts.Queue {
+	runCtx, runCancel := context.WithCancel(context.Background())
 	m := &manager{
-		log:     log,
-		workers: runtime.NumCPU(),
-		jobCh:   make(chan *pendingTask, defaultQueueSize),
-		stopCh:  make(chan struct{}),
+		log:       log,
+		workers:   runtime.NumCPU(),
+		jobCh:     make(chan *pendingTask, defaultQueueSize),
+		stopCh:    make(chan struct{}),
+		msgCh:     make(chan contracts.RawMessage, defaultQueueSize),
+		runCancel: runCancel,
 	}
+	m.ps = driverkit.NewPubSubRunner(3)
+	m.ps.SetPrimaryUp(true)
+	m.msgSched = driverkit.NewRawScheduler(runCtx, m.routeLocal, nil)
+	go m.msgSched.Run()
 	for _, o := range opts {
 		o(m)
 	}
@@ -132,6 +144,7 @@ func (m *manager) Stop() {
 	close(m.jobCh)
 	m.mu.Unlock()
 	m.wg.Wait()
+	m.runCancel()
 }
 
 func (m *manager) Job(job contracts.QueueJob, args []contracts.QueueArg) contracts.QueuePending {

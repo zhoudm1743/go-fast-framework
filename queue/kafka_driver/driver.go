@@ -64,10 +64,17 @@ type KafkaDriver struct {
 	writer  kafkaWriter
 	readers []kafkaReader
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	scheduler *driverkit.Scheduler
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	scheduler     *driverkit.Scheduler
+	deps          driverDeps
+	ps            *driverkit.PubSubRunner
+	psMu          sync.Mutex
+	psCtx         context.Context
+	psCancel      context.CancelFunc
+	psSched       *driverkit.RawScheduler
+	startedTopics sync.Map
 
 	mu      sync.Mutex
 	stopped bool
@@ -149,7 +156,9 @@ func newWithDeps(log contracts.Log, cfg Config, deps driverDeps) (*KafkaDriver, 
 		writer: deps.newWriter(),
 		ctx:    runCtx,
 		cancel: runCancel,
+		deps:   deps,
 	}
+	k.initPubSub()
 	k.scheduler = driverkit.NewScheduler(runCtx, k.publish, func(p driverkit.Payload, err error) {
 		k.log.WithError(err).WithField("job", p.Signatures).
 			Error("[GoFast] kafka queue 延迟任务写回失败")
@@ -322,6 +331,9 @@ func (k *KafkaDriver) Stop() {
 	k.cancel()
 	k.mu.Unlock()
 
+	if k.ps != nil {
+		_ = k.ps.Close(context.Background())
+	}
 	for _, r := range k.readers {
 		_ = r.Close()
 	}

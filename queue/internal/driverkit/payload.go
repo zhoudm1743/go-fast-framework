@@ -74,6 +74,23 @@ func (r *ResolvedJob) Handle(driver string) error {
 	return job.Handle(anyArgs...)
 }
 
+// ResolveChains 从持久化载荷按签名重建完整任务链。
+func ResolveChains(p Payload) ([]contracts.QueueChain, error) {
+	chains := make([]contracts.QueueChain, 0, len(p.Jobs))
+	for _, raw := range p.Jobs {
+		rj, err := ResolveJob(raw)
+		if err != nil {
+			return nil, err
+		}
+		job := GetJob(rj.signature)
+		if job == nil {
+			return nil, fmt.Errorf("[GoFast] queue: 未注册的任务类型 %q", rj.signature)
+		}
+		chains = append(chains, contracts.QueueChain{Job: job, Args: rj.args})
+	}
+	return chains, nil
+}
+
 // ExecChain 同步按顺序执行任务链；任一失败即终止。
 func ExecChain(chain []contracts.QueueChain, driver string) error {
 	for _, item := range chain {

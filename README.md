@@ -85,7 +85,7 @@ func main() {
 | **filesystem** | `filesystem/` | 文件存储，本地/OSS/COS/MinIO/S3 |
 | **jwt** | `jwt/` | JWT 鉴权服务 |
 | **event** | `event/` | 事件系统 |
-| **queue** | `queue/` | 队列系统，支持 memory / redis / kafka / rabbitmq 驱动 |
+| **queue** | `queue/` | 队列系统（任务 + 消息双模式），支持 memory / redis / kafka / rabbitmq / messaging 驱动 |
 | **schedule** | `schedule/` | 基于 cron 的任务调度 |
 | **fast** | `fast/` | CLI 控制台，脚手架命令 |
 | **id** | `id/` | UUID v7 时序 ID 生成 |
@@ -127,7 +127,7 @@ go get github.com/zhoudm1743/gofast-gin@latest
 
 ```yaml
 queue:
-  driver: rabbitmq        # memory（默认）| redis | kafka | rabbitmq
+  driver: rabbitmq        # memory（默认）| redis | kafka | rabbitmq | messaging
   workers: 2              # 消费协程数（memory 默认 CPU 核数，其余默认 1）
 
   redis:
@@ -153,6 +153,26 @@ queue:
     prefetch: 4           # 每个消费者 channel 的 QoS 预取数，默认 workers*2
     dial_timeout: 5s
     shutdown_timeout: 10s # 优雅停机等待在途任务完成并 Ack 的最长时间
+
+  # driver: messaging 时生效：RabbitMQ 主通道 + Redis 兜底/统一延时 + 本地磁盘 spill 三级高可靠引擎
+  messaging:
+    auto_run: true        # Boot 时自动后台启动 Run(ctx)；false 时由业务自行调用 facades.Queue().Run(ctx)
+    queue_prefix: hycharge
+    rabbitmq:
+      url: amqp://rabbitmq:rabbitmq@127.0.0.1:5672/
+      exchange: hycharge.exchange
+      reconnect_delay: 3s
+      publish_timeout: 2s # Confirm 超时即降级 Redis，不阻塞协议 Handler
+    redis:
+      addr: 127.0.0.1:6379
+      password: ""        # 密码不内置默认值，由 config.yaml 注入
+      db: 0
+    spill_dir: storage/spill/messaging
+    delay_poll_ms: 200
+    retry:
+      max_attempts: 3     # 默认重试 3 次（不含首次执行）
+      base_delay: 1s      # 指数退避基数（1s / 2s / 4s）
+    shutdown_timeout: 10s
 ```
 
 持久化驱动（`redis` / `kafka` / `rabbitmq`）在消费端按任务签名重建任务实例，需在应用启动时注册工厂（三个驱动共享同一注册表，内核 `notify` 的异步任务已自动注册）：
@@ -165,7 +185,43 @@ rabbitmq_driver.Register("order:send_sms", func() contracts.QueueJob {
 })
 ```
 
-> 说明：`Delay` 延迟投递与失败重试退避由进程内调度器到期后写回 broker；若进程在到期前退出，尚未写回的延迟/重试任务不会保留。
+> 说明：单介质驱动（`rabbitmq` / `kafka` / `redis`）的 `Delay` 延迟投递与失败重试退避由进程内调度器到期后写回 broker；`messaging` 驱动统一使用 Redis ZSET 存储延时与重试消息，进程重启不丢失。
+
+### 消息模式（Topic / Pub-Sub）
+
+`contracts.Queue` 同时提供任务模式（`Job` / `Chain`）与消息模式（`Publish` / `Subscribe` / `Run` / `Close` / `Stats`），消息模型为 `contracts.RawMessage`（含 `ID` / `RequestID` / `Topic` / `Key` / `Type` / `Payload` / `Delay` / `Attempt`）：
+
+```go
+q := facades.Queue()
+
+// 订阅主题：支持并发数与业务幂等钩子 WithDeduper
+q.Subscribe("fee.settle", func(ctx context.Context, msg contracts.RawMessage) error {
+    // 处理计费/结算消息；返回 error 触发指数退避重试，耗尽后自动写入 fee.settle.dlq
+    return handleSettle(ctx, msg)
+},
+    contracts.WithConcurrency(4),
+    contracts.WithDeduper(func(ctx context.Context, msg contracts.RawMessage) (bool, error) {
+        // done 已存在 → skip=true 直接 Ack；proc 已被其他 worker 占用（首次投递）→ 返回 error 退避重试
+        return idem.CheckAndMark(ctx, msg.RequestID, msg.Attempt)
+    }),
+)
+
+// 启动消费循环（messaging 驱动默认 auto_run=true，无需重复调用）
+go func() { _ = q.Run(ctx) }()
+
+// 发布消息：messaging 驱动下成功返回即代表已受理（RabbitMQ → Redis → 本地磁盘 spill 三级兜底）
+err := q.Publish(ctx, contracts.RawMessage{
+    RequestID: "req-order-001-P4", // 业务链路 ID，全链路透传
+    Topic:     "fee.settle",
+    Key:       "order-001",
+    Type:      "P4",
+    Payload:   payloadBytes,
+    Delay:     0,                  // >0 时写入 Redis ZSET 延时投递（如 P5 超时强结）
+})
+```
+
+- **死信队列**：handler 重试耗尽后自动写入 `<topic>.dlq`，载荷为 `contracts.DLQEnvelope`（含原始 Topic、错误信息、Attempt、失败时间与原消息），可正常 `Subscribe("<topic>.dlq", ...)` 消费告警。
+- **幂等接线建议**：业务 `proc/done` 状态机中，仅 `done` 存在时返回 `skip=true`；若 `proc` 已存在且 `msg.Attempt == 0`（其他 worker 正在处理同一 `RequestID`），返回 `error` 让框架退避重试；`msg.Attempt > 0` 的框架重试应放行执行，避免把重试误判为重复消息。
 
 ---
 

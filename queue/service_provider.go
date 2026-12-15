@@ -1,11 +1,13 @@
 package queue
 
 import (
+	"context"
 	"fmt"
 	"time"
 
 	"github.com/zhoudm1743/go-fast-framework/foundation"
 	"github.com/zhoudm1743/go-fast-framework/queue/kafka_driver"
+	"github.com/zhoudm1743/go-fast-framework/queue/messaging"
 	"github.com/zhoudm1743/go-fast-framework/queue/rabbitmq_driver"
 	"github.com/zhoudm1743/go-fast-framework/queue/redis_driver"
 )
@@ -60,17 +62,54 @@ func (sp *ServiceProvider) Register(app foundation.Application) {
 				Prefetch:    cfg.GetInt("queue.rabbitmq.prefetch", 0),
 				DialTimeout: parseDuration(cfg.GetString("queue.rabbitmq.dial_timeout", "5s"), 5*time.Second),
 			})
+		case "messaging":
+			return messaging.New(log, messaging.Config{
+				QueuePrefix:     cfg.GetString("queue.messaging.queue_prefix", "hycharge"),
+				RabbitMQURL:     cfg.GetString("queue.messaging.rabbitmq.url", ""),
+				Exchange:        cfg.GetString("queue.messaging.rabbitmq.exchange", "hycharge.exchange"),
+				ReconnectDelay:  parseDuration(cfg.GetString("queue.messaging.rabbitmq.reconnect_delay", "3s"), 3*time.Second),
+				PublishTimeout:  parseDuration(cfg.GetString("queue.messaging.rabbitmq.publish_timeout", "2s"), 2*time.Second),
+				RedisAddr:       cfg.GetString("queue.messaging.redis.addr", "127.0.0.1:6379"),
+				RedisPassword:   cfg.GetString("queue.messaging.redis.password", ""),
+				RedisDB:         cfg.GetInt("queue.messaging.redis.db", 0),
+				SpillDir:        cfg.GetString("queue.messaging.spill_dir", "storage/spill/messaging"),
+				DelayPoll:       time.Duration(cfg.GetInt("queue.messaging.delay_poll_ms", 200)) * time.Millisecond,
+				MaxRetries:      cfg.GetInt("queue.messaging.retry.max_attempts", 3),
+				RetryBaseDelay:  parseDuration(cfg.GetString("queue.messaging.retry.base_delay", "1s"), time.Second),
+				ShutdownTimeout: parseDuration(cfg.GetString("queue.messaging.shutdown_timeout", "10s"), 10*time.Second),
+			})
 		default:
-			return nil, fmt.Errorf("[GoFast] queue: 未知驱动 %q（可选 memory / redis / kafka / rabbitmq）", driver)
+			return nil, fmt.Errorf("[GoFast] queue: 未知驱动 %q（可选 memory / redis / kafka / rabbitmq / messaging）", driver)
 		}
 	})
 }
 
 func (sp *ServiceProvider) Boot(app foundation.Application) error {
-	// 优雅关闭：与 cache 一致，采用惰性模式，仅当队列已构造时才 Stop。
+	var runCancel context.CancelFunc
+	if app.Config().GetString("queue.driver", "memory") == "messaging" &&
+		app.Config().GetBool("queue.messaging.auto_run", true) {
+		q, err := app.Make("queue")
+		if err != nil {
+			return err
+		}
+		if r, ok := q.(interface{ Run(context.Context) error }); ok {
+			var runCtx context.Context
+			runCtx, runCancel = context.WithCancel(context.Background())
+			go func() { _ = r.Run(runCtx) }()
+		}
+	}
+
 	app.OnShutdown(func() {
+		if runCancel != nil {
+			runCancel()
+		}
 		if q, err := app.Make("queue"); err == nil {
-			if s, ok := q.(interface{ Stop() }); ok {
+			switch s := q.(type) {
+			case interface{ Close(context.Context) error }:
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = s.Close(ctx)
+			case interface{ Stop() }:
 				s.Stop()
 			}
 		}

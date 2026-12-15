@@ -29,14 +29,18 @@ type Config struct {
 
 // RedisDriver 基于 Redis 的队列驱动。
 type RedisDriver struct {
-	client  *redis.Client
-	log     contracts.Log
-	prefix  string
-	workers int
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	stopped bool
+	client        *redis.Client
+	log           contracts.Log
+	prefix        string
+	workers       int
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+	mu            sync.Mutex
+	stopped       bool
+	ps            *driverkit.PubSubRunner
+	psMu          sync.Mutex
+	psCtx         context.Context
+	startedTopics sync.Map
 }
 
 // New 创建 Redis 队列驱动并启动 worker。
@@ -62,6 +66,7 @@ func New(log contracts.Log, cfg Config) (*RedisDriver, error) {
 		workers: cfg.Workers,
 		stopCh:  make(chan struct{}),
 	}
+	r.initPubSub()
 	r.startWorkers()
 	return r, nil
 }
@@ -182,6 +187,9 @@ func (r *RedisDriver) Stop() {
 	r.stopped = true
 	r.mu.Unlock()
 	close(r.stopCh)
+	if r.ps != nil {
+		_ = r.ps.Close(context.Background())
+	}
 	r.wg.Wait()
 	_ = r.client.Close()
 }
