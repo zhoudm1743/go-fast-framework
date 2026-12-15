@@ -85,7 +85,7 @@ func main() {
 | **filesystem** | `filesystem/` | 文件存储，本地/OSS/COS/MinIO/S3 |
 | **jwt** | `jwt/` | JWT 鉴权服务 |
 | **event** | `event/` | 事件系统 |
-| **queue** | `queue/` | 队列系统 |
+| **queue** | `queue/` | 队列系统，支持 memory / redis / kafka / rabbitmq 驱动 |
 | **schedule** | `schedule/` | 基于 cron 的任务调度 |
 | **fast** | `fast/` | CLI 控制台，脚手架命令 |
 | **id** | `id/` | UUID v7 时序 ID 生成 |
@@ -120,6 +120,52 @@ go get github.com/zhoudm1743/gofast-fiber@latest
 # 或
 go get github.com/zhoudm1743/gofast-gin@latest
 ```
+
+### 队列驱动配置
+
+注册 `&queue.ServiceProvider{}` 后通过 `facades.Queue()` 使用。默认 `memory`（进程内 worker 池，零外部依赖），也可切换为 `redis` / `kafka` / `rabbitmq`：
+
+```yaml
+queue:
+  driver: rabbitmq        # memory（默认）| redis | kafka | rabbitmq
+  workers: 2              # 消费协程数（memory 默认 CPU 核数，其余默认 1）
+
+  redis:
+    host: 127.0.0.1
+    port: 6379
+    password: ""
+    db: 0
+    prefix: gofast
+
+  kafka:
+    brokers: ["192.168.110.223:9092"]
+    topic: gofast-queue   # default 队列写入该 topic，其他队列写入 <topic>-<queue>
+    queues: ["default", "emails"]  # 消费的队列列表
+    group_id: gofast-queue
+    username: ""          # 可选 SASL PLAIN
+    password: ""
+    dial_timeout: 5s
+
+  rabbitmq:
+    url: amqp://rabbitmq:rabbitmq@127.0.0.1:5672/
+    prefix: gofast        # 队列名 <prefix>.<queue>（如 gofast.default、gofast.emails）
+    queues: ["default", "emails"]
+    prefetch: 4           # 每个消费者 channel 的 QoS 预取数，默认 workers*2
+    dial_timeout: 5s
+    shutdown_timeout: 10s # 优雅停机等待在途任务完成并 Ack 的最长时间
+```
+
+持久化驱动（`redis` / `kafka` / `rabbitmq`）在消费端按任务签名重建任务实例，需在应用启动时注册工厂（三个驱动共享同一注册表，内核 `notify` 的异步任务已自动注册）：
+
+```go
+import "github.com/zhoudm1743/go-fast-framework/queue/rabbitmq_driver"
+
+rabbitmq_driver.Register("order:send_sms", func() contracts.QueueJob {
+    return &SendSMSJob{}
+})
+```
+
+> 说明：`Delay` 延迟投递与失败重试退避由进程内调度器到期后写回 broker；若进程在到期前退出，尚未写回的延迟/重试任务不会保留。
 
 ---
 

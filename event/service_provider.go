@@ -15,6 +15,16 @@ func (sp *ServiceProvider) Register(app foundation.Application) {
 }
 
 func (sp *ServiceProvider) Boot(app foundation.Application) error {
+	// 若容器已注册队列服务，自动注入事件总线，使 Enable=true 的监听器走队列异步执行。
+	if app.Bound("queue") {
+		if q, err := app.Make("queue"); err == nil {
+			if ev, ok := app.MustMake("event").(*manager); ok {
+				if cq, ok := q.(contracts.Queue); ok {
+					ev.SetQueue(cq)
+				}
+			}
+		}
+	}
 	return nil
 }
 

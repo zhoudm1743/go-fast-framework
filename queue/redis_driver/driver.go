@@ -9,6 +9,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"github.com/zhoudm1743/go-fast-framework/contracts"
+	"github.com/zhoudm1743/go-fast-framework/queue/internal/driverkit"
 )
 
 var bgCtx = context.Background()
@@ -24,16 +25,6 @@ type Config struct {
 	DB       int
 	Prefix   string
 	Workers  int
-}
-
-// serialized 序列化的任务载荷。
-type serialized struct {
-	Signatures []string          `json:"signatures"`
-	Jobs       []json.RawMessage `json:"jobs"`
-	Queue      string            `json:"queue"`
-	Retry      int               `json:"retry"`
-	Attempts   int               `json:"attempts"`
-	CreatedAt  int64             `json:"created_at"`
 }
 
 // RedisDriver 基于 Redis 的队列驱动。
@@ -116,7 +107,7 @@ func (r *RedisDriver) worker() {
 			continue
 		}
 
-		var payload serialized
+		var payload driverkit.Payload
 		if err := json.Unmarshal([]byte(result[1]), &payload); err != nil {
 			r.log.Errorf("[GoFast] redis queue unmarshal: %v", err)
 			continue
@@ -147,7 +138,7 @@ func (r *RedisDriver) processDelayed() {
 }
 
 // execute 执行单个任务（含重试处理）。
-func (r *RedisDriver) execute(payload serialized) {
+func (r *RedisDriver) execute(payload driverkit.Payload) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.log.Errorf("[GoFast] redis queue panic in %v: %v", payload.Signatures, rec)
@@ -155,12 +146,12 @@ func (r *RedisDriver) execute(payload serialized) {
 	}()
 
 	for _, rawJob := range payload.Jobs {
-		job, err := resolveJob(rawJob)
+		job, err := driverkit.ResolveJob(rawJob)
 		if err != nil {
 			r.log.Errorf("[GoFast] redis queue resolve job: %v", err)
 			return
 		}
-		if err := job.Handle(); err != nil {
+		if err := job.Handle("redis"); err != nil {
 			if payload.Attempts <= payload.Retry {
 				payload.Attempts++
 				r.retryJob(payload)
@@ -174,7 +165,7 @@ func (r *RedisDriver) execute(payload serialized) {
 }
 
 // retryJob 将失败任务重新放回延迟队列。
-func (r *RedisDriver) retryJob(payload serialized) {
+func (r *RedisDriver) retryJob(payload driverkit.Payload) {
 	backoff := time.Duration(payload.Attempts) * 500 * time.Millisecond
 	payload.CreatedAt = time.Now().Add(backoff).Unix()
 	data, _ := json.Marshal(payload)
@@ -196,21 +187,18 @@ func (r *RedisDriver) Stop() {
 }
 
 // enqueue 将任务推送到 Redis 队列。
-func (r *RedisDriver) enqueue(p *pending) error {
-	payload := serialized{
-		Queue:     p.queue,
-		Retry:     p.retry,
-		Attempts:  1,
-		CreatedAt: time.Now().Unix(),
+func (r *RedisDriver) enqueue(p *driverkit.Pending) error {
+	sigs, rawJobs, err := driverkit.MarshalJobs(p.GetJobs())
+	if err != nil {
+		return fmt.Errorf("[GoFast] redis queue marshal: %w", err)
 	}
-
-	for _, item := range p.jobs {
-		payload.Signatures = append(payload.Signatures, item.Job.Signature())
-		job, err := marshalJob(item.Job, item.Args)
-		if err != nil {
-			return fmt.Errorf("[GoFast] redis queue marshal: %w", err)
-		}
-		payload.Jobs = append(payload.Jobs, job)
+	payload := driverkit.Payload{
+		Signatures: sigs,
+		Jobs:       rawJobs,
+		Queue:      p.GetQueue(),
+		Retry:      p.GetRetry(),
+		Attempts:   1,
+		CreatedAt:  time.Now().Unix(),
 	}
 
 	data, err := json.Marshal(payload)
@@ -219,24 +207,11 @@ func (r *RedisDriver) enqueue(p *pending) error {
 	}
 
 	// 延迟任务写入 ZSET，即发任务写入 LPUSH
-	if !p.delay.IsZero() {
+	if !p.GetDelay().IsZero() {
 		return r.client.ZAdd(bgCtx, r.delayedKey(), redis.Z{
-			Score:  float64(p.delay.Unix()),
+			Score:  float64(p.GetDelay().Unix()),
 			Member: string(data),
 		}).Err()
 	}
-	return r.client.LPush(bgCtx, r.queueKey(p.queue), string(data)).Err()
-}
-
-// ── contracts.Queue 实现 ─────────────────────────────────────────────
-
-func (r *RedisDriver) Job(job contracts.QueueJob, args []contracts.QueueArg) contracts.QueuePending {
-	return &pending{
-		mgr:  r,
-		jobs: []contracts.QueueChain{{Job: job, Args: args}},
-	}
-}
-
-func (r *RedisDriver) Chain(jobs []contracts.QueueChain) contracts.QueuePending {
-	return &pending{mgr: r, jobs: jobs}
+	return r.client.LPush(bgCtx, r.queueKey(p.GetQueue()), string(data)).Err()
 }

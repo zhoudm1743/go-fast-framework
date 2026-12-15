@@ -6,22 +6,25 @@ import (
 	"sync"
 
 	"github.com/zhoudm1743/go-fast-framework/contracts"
+	goqueue "github.com/zhoudm1743/go-fast-framework/queue"
 )
 
 // manager 事件总线实现。
 type manager struct {
-	mu       sync.RWMutex
-	handlers map[string][]contracts.EventListener
-	events   map[string]contracts.Eventer
-	log      contracts.Log
-	queueMgr contracts.Queue
+	mu        sync.RWMutex
+	handlers  map[string][]contracts.EventListener
+	listeners map[string]contracts.EventListener
+	events    map[string]contracts.Eventer
+	log       contracts.Log
+	queueMgr  contracts.Queue
 }
 
 // New 创建事件管理器。
 func New() contracts.Event {
 	return &manager{
-		handlers: make(map[string][]contracts.EventListener),
-		events:   make(map[string]contracts.Eventer),
+		handlers:  make(map[string][]contracts.EventListener),
+		listeners: make(map[string]contracts.EventListener),
+		events:    make(map[string]contracts.Eventer),
 	}
 }
 
@@ -51,6 +54,17 @@ func (m *manager) Register(events map[contracts.Eventer][]contracts.EventListene
 		key := eventKey(e)
 		m.events[key] = e
 		m.handlers[key] = append(m.handlers[key], listeners...)
+		for _, l := range listeners {
+			sig := l.Signature()
+			if _, exists := m.listeners[sig]; exists {
+				continue
+			}
+			m.listeners[sig] = l
+			jobSig := "event:" + sig
+			goqueue.RegisterJob(jobSig, func() contracts.QueueJob {
+				return &listenerJob{signature: jobSig, mgr: m}
+			})
+		}
 	}
 }
 
@@ -135,14 +149,37 @@ func (m *manager) logError(format string, args ...any) {
 // ── listenerJob ──────────────────────────────────────────────────────
 
 // listenerJob 将 EventListener 包装为 contracts.QueueJob，使事件监听器可通过队列系统调度。
+// 持久化驱动反序列化重建时按 signature 从所属事件总线解析监听器实例。
 type listenerJob struct {
-	listener contracts.EventListener
+	listener  contracts.EventListener
+	signature string
+	mgr       *manager
 }
 
 func (j *listenerJob) Signature() string {
+	if j.signature != "" {
+		return j.signature
+	}
 	return "event:" + j.listener.Signature()
 }
 
 func (j *listenerJob) Handle(args ...any) error {
-	return j.listener.Handle(args...)
+	if j.listener != nil {
+		return j.listener.Handle(args...)
+	}
+	j.mgr.mu.RLock()
+	l := j.mgr.listeners[j.listenerName()]
+	j.mgr.mu.RUnlock()
+	if l == nil {
+		return fmt.Errorf("[GoFast] event: 未注册的监听器 %q", j.listenerName())
+	}
+	return l.Handle(args...)
+}
+
+func (j *listenerJob) listenerName() string {
+	const prefix = "event:"
+	if len(j.signature) > len(prefix) && j.signature[:len(prefix)] == prefix {
+		return j.signature[len(prefix):]
+	}
+	return j.signature
 }

@@ -13,9 +13,9 @@ import (
 // ── radar 埋点测试桩 ─────────────────────────────────────────────────
 
 type stubRadarTracer struct {
-	mu     sync.Mutex
-	spans  []string
-	span   *stubRadarSpan
+	mu    sync.Mutex
+	spans []string
+	span  *stubRadarSpan
 }
 
 func (t *stubRadarTracer) Start(ctx context.Context, name string, opts ...contracts.RadarSpanOption) (context.Context, contracts.RadarSpan) {
@@ -27,18 +27,37 @@ func (t *stubRadarTracer) Start(ctx context.Context, name string, opts ...contra
 }
 
 type stubRadarSpan struct {
-	ended    bool
+	mu          sync.Mutex
+	ended       bool
 	errRecorded bool
-	statusSet contracts.RadarStatusCode
+	statusSet   contracts.RadarStatusCode
 }
 
-func (s *stubRadarSpan) End()                                       { s.ended = true }
-func (s *stubRadarSpan) SetAttributes(...contracts.RadarAttr)       {}
-func (s *stubRadarSpan) AddEvent(string, ...contracts.RadarAttr)    {}
-func (s *stubRadarSpan) RecordError(error)                          { s.errRecorded = true }
-func (s *stubRadarSpan) SetStatus(c contracts.RadarStatusCode, _ string) { s.statusSet = c }
-func (s *stubRadarSpan) TraceID() string                            { return "trace" }
-func (s *stubRadarSpan) SpanID() string                             { return "span" }
+func (s *stubRadarSpan) End() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = true
+}
+func (s *stubRadarSpan) SetAttributes(...contracts.RadarAttr)    {}
+func (s *stubRadarSpan) AddEvent(string, ...contracts.RadarAttr) {}
+func (s *stubRadarSpan) RecordError(error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errRecorded = true
+}
+func (s *stubRadarSpan) SetStatus(c contracts.RadarStatusCode, _ string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statusSet = c
+}
+func (s *stubRadarSpan) TraceID() string { return "trace" }
+func (s *stubRadarSpan) SpanID() string  { return "span" }
+
+func (s *stubRadarSpan) snapshot() (ended, errRecorded bool, status contracts.RadarStatusCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ended, s.errRecorded, s.statusSet
+}
 
 type jobOK struct{ done chan struct{} }
 
@@ -82,10 +101,14 @@ func TestQueueWorkerSpan_Success(t *testing.T) {
 	if len(tracer.spans) != 1 || tracer.spans[0] != "queue.exec test:ok" {
 		t.Fatalf("spans = %v", tracer.spans)
 	}
-	if tracer.span == nil || !tracer.span.ended {
+	if tracer.span == nil {
+		t.Fatal("span must be created")
+	}
+	ended, errRecorded, _ := tracer.span.snapshot()
+	if !ended {
 		t.Fatal("span must be ended")
 	}
-	if tracer.span.errRecorded {
+	if errRecorded {
 		t.Fatal("no error should be recorded on success")
 	}
 }
@@ -103,10 +126,14 @@ func TestQueueWorkerSpan_Failure(t *testing.T) {
 	waitCh(t, j.done)
 	time.Sleep(50 * time.Millisecond)
 
-	if tracer.span == nil || !tracer.span.errRecorded {
+	if tracer.span == nil {
+		t.Fatal("span must be created")
+	}
+	_, errRecorded, status := tracer.span.snapshot()
+	if !errRecorded {
 		t.Fatal("error must be recorded on span")
 	}
-	if tracer.span.statusSet != contracts.RadarStatusError {
+	if status != contracts.RadarStatusError {
 		t.Fatal("span status must be error")
 	}
 }
