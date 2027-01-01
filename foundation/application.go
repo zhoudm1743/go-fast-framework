@@ -2,6 +2,7 @@ package foundation
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -9,14 +10,14 @@ import (
 	"github.com/zhoudm1743/go-fast-framework/contracts"
 )
 
-const Version = "1.7.0"
+const Version = "1.8.0"
 
 // Application 应用实例接口，嵌入 Container。
 type Application interface {
 	Container
 
 	// Boot 按声明顺序依次执行所有 Provider 的 Register，然后依次执行 Boot。
-	// 多次调用安全（幂等），仅首次调用生效。
+	// 多次调用安全（幂等），并发调用会阻塞等待首次引导完成；引导失败时 panic。
 	Boot()
 	// SetProviders 设置服务提供者列表（应在 Boot 之前调用）。
 	SetProviders(providers []ServiceProvider)
@@ -26,9 +27,9 @@ type Application interface {
 	StoragePath(path ...string) string
 	// Version 返回框架版本号。
 	Version() string
-	// IsBooted 是否已引导（或正在引导中）。
+	// IsBooted 是否已完成引导（仅所有即时 Provider Boot 成功后返回 true）。
 	IsBooted() bool
-	// Shutdown 优雅关闭，按注册逆序执行 shutdown hooks。
+	// Shutdown 优雅关闭，按注册逆序执行 shutdown hooks（幂等，可重复调用）。
 	Shutdown()
 	// OnShutdown 注册关闭回调。
 	OnShutdown(hook func())
@@ -61,22 +62,41 @@ type Application interface {
 	Gate() contracts.Gate
 }
 
-// deferredEntry 将一个 DeferredProvider 与 sync.Once 绑定，保证线程安全地只初始化一次。
+// deferredEntry 延迟服务提供者初始化状态。
+// ready 用原子变量保证热路径零锁；慢路径用互斥锁 + done channel 实现并发单飞、
+// 失败可重试，以及同 Provider 内部重入解析时的防死锁。
 type deferredEntry struct {
 	provider DeferredProvider
-	once     sync.Once
-	err      error
+	ready    atomic.Bool // 完整初始化成功，供无锁快速检查
+
+	mu         sync.Mutex
+	registered bool // Register 已成功执行
+	booting    bool // 当前有 goroutine 正在执行初始化
+	ownerGID   uint64
+	done       chan struct{}
+	lastErr    error
 }
 
 // application Application 接口的默认实现
 type application struct {
 	*container
-	basePath      string
-	providers     []ServiceProvider
-	booted        atomic.Bool // 原子操作保证并发安全的引导状态
-	shutdownHooks []func()
-	mu            sync.Mutex
-	deferredMap   map[string]*deferredEntry // service key → deferred entry
+	basePath  string
+	mu        sync.Mutex // 保护 providers、Boot/Shutdown 状态转换与 shutdownHooks
+	providers []ServiceProvider
+
+	bootOK   atomic.Bool // 完整引导成功标志（IsBooted 读取，零锁）
+	booting  bool
+	bootGID  uint64
+	bootDone chan struct{}
+	bootErr  error
+
+	deferredMap atomic.Pointer[map[string]*deferredEntry] // 写时复制 + 原子读，Make/Bound 零锁查询
+
+	shutdownHooks    []func()
+	shuttingDown     bool
+	shutdownComplete bool
+	shutdownGID      uint64
+	shutdownDone     chan struct{}
 }
 
 // NewApplication 创建一个新的 Application 实例。
@@ -85,9 +105,9 @@ func NewApplication(basePath string) Application {
 	app := &application{
 		basePath: basePath,
 	}
-	// 容器在构造时注入 app 引用，消除 setApp 竞态风险
 	c := newContainer(app)
 	app.container = c
+	app.deferredMap.Store(&map[string]*deferredEntry{})
 	// 把 app 自己也注册到容器，方便 facades.App() 之外的场景使用
 	app.Instance("app", app)
 	return app
@@ -99,47 +119,107 @@ func (a *application) SetProviders(providers []ServiceProvider) {
 	a.providers = providers
 }
 
-// AppSetter 由 faades 包在 init() 中注入，Boot() 阶段自动调用。
+// AppSetter 由 facades 包在 init() 中注入，Boot() 阶段自动调用。
 // 避免 foundation 直接 import facades 产生循环依赖。
 var AppSetter func(Application)
 
 func (a *application) Boot() {
-	// ── 幂等检查：使用 CAS 确保仅首次调用者执行引导 ──────────────────
-	if !a.booted.CompareAndSwap(false, true) {
+	gid := goroutineID()
+	for {
+		a.mu.Lock()
+		if a.bootOK.Load() {
+			a.mu.Unlock()
+			return
+		}
+		if a.booting {
+			if a.bootGID == gid {
+				// Provider 内部重入调用 app.Boot()，直接返回避免等待自身死锁
+				a.mu.Unlock()
+				return
+			}
+			done := a.bootDone
+			a.mu.Unlock()
+			<-done
+			a.mu.Lock()
+			err := a.bootErr
+			a.mu.Unlock()
+			if err != nil {
+				panic(err)
+			}
+			continue
+		}
+
+		// 当前 goroutine 负责执行引导；bootOK 仅在全部成功后置位
+		a.booting = true
+		a.bootGID = gid
+		a.bootErr = nil
+		done := make(chan struct{})
+		a.bootDone = done
+		a.mu.Unlock()
+
+		a.runBootPhases(done)
 		return
 	}
+}
+
+func (a *application) runBootPhases(done chan struct{}) {
+	var bootErr error
+	defer func() {
+		r := recover()
+		if r != nil {
+			if e, ok := r.(error); ok {
+				bootErr = e
+			} else {
+				bootErr = fmt.Errorf("%v", r)
+			}
+		}
+
+		a.mu.Lock()
+		a.booting = false
+		a.bootGID = 0
+		a.bootErr = bootErr
+		if bootErr == nil {
+			a.bootOK.Store(true)
+		}
+		close(done)
+		a.mu.Unlock()
+
+		// 保留原失败即 panic 语义（并发等待者也会收到同一错误 panic）
+		if r != nil {
+			panic(r)
+		}
+	}()
 
 	if AppSetter != nil {
 		AppSetter(a)
 	}
 
 	a.mu.Lock()
-	a.deferredMap = make(map[string]*deferredEntry)
+	providers := make([]ServiceProvider, len(a.providers))
+	copy(providers, a.providers)
+	a.mu.Unlock()
 
-	// 分离即时 Provider 和延迟 Provider
+	deferredTable := make(map[string]*deferredEntry)
 	var immediate []ServiceProvider
-	for _, p := range a.providers {
+	for _, p := range providers {
 		if dp, ok := p.(DeferredProvider); ok {
 			entry := &deferredEntry{provider: dp}
 			for _, key := range dp.DeferredServices() {
-				a.deferredMap[key] = entry
+				deferredTable[key] = entry
 			}
 		} else {
 			immediate = append(immediate, p)
 		}
 	}
+	a.deferredMap.Store(&deferredTable)
 
 	// 收集所有 provider（含 deferred）的 ConfigDefaults
 	var configProviders []ConfigProvider
-	for _, p := range a.providers {
+	for _, p := range providers {
 		if cp, ok := p.(ConfigProvider); ok {
 			configProviders = append(configProviders, cp)
 		}
 	}
-
-	// 释放锁：provider 的 Register/Boot 可能回调 Make、OnShutdown 等方法，
-	// 若持锁调用会导致死锁。
-	a.mu.Unlock()
 
 	// Phase 1: Register 所有即时 Provider
 	for _, p := range immediate {
@@ -158,7 +238,7 @@ func (a *application) Boot() {
 	// Phase 2: Boot 所有即时 Provider
 	for _, p := range immediate {
 		if err := p.Boot(a); err != nil {
-			panic(fmt.Sprintf("[GoFast] boot provider failed: %v", err))
+			panic(fmt.Errorf("[GoFast] boot provider %T failed: %w", p, err))
 		}
 	}
 
@@ -168,7 +248,7 @@ func (a *application) Boot() {
 		for _, p := range immediate {
 			if m, ok := p.(DBMigrator); ok {
 				if err := m.MigrateDB(db); err != nil {
-					panic(fmt.Sprintf("[GoFast] migrate (db) failed: %v", err))
+					panic(fmt.Errorf("[GoFast] migrate provider %T (db) failed: %w", p, err))
 				}
 			}
 		}
@@ -186,43 +266,114 @@ func (a *application) Boot() {
 }
 
 // bootDeferredIfNeeded 在首次 Make 延迟服务时触发其 Provider 的 Register + Boot。
-// 使用 sync.Once 确保同一 Provider 只初始化一次，并发安全。
-// 初始化完成后自动检测并执行可选接口（Migrator/DBMigrator/RouteRegistrar）。
-func (a *application) bootDeferredIfNeeded(key string) {
-	a.mu.Lock()
-	entry, ok := a.deferredMap[key]
-	a.mu.Unlock()
+// 并发单飞、失败可重试（错误通过返回值传递，不在 Make 中直接 panic）。
+func (a *application) bootDeferredIfNeeded(key string) error {
+	table := a.deferredMap.Load()
+	if table == nil {
+		return nil
+	}
+	entry, ok := (*table)[key]
 	if !ok {
-		return
+		return nil
+	}
+	// 热路径：已初始化完成则零锁直接返回
+	if entry.ready.Load() {
+		return nil
 	}
 
-	entry.once.Do(func() {
-		entry.provider.Register(a)
-		entry.err = entry.provider.Boot(a)
-		if entry.err != nil {
-			return
+	gid := goroutineID()
+	for {
+		entry.mu.Lock()
+		if entry.ready.Load() {
+			entry.mu.Unlock()
+			return nil
 		}
-		// 延迟加载的 Provider 初始化完成后，执行可选的生命周期钩子
-		a.runDeferredLifecycleHooks(entry.provider)
-	})
-	if entry.err != nil {
-		panic(fmt.Sprintf("[GoFast] boot deferred provider failed: %v", entry.err))
+		// 同一延迟 Provider 的 Register/Boot 内部解析自己声明的其他 key：
+		// Register 已完成绑定，直接放行交给容器解析，避免等待自身死锁。
+		if entry.booting && entry.ownerGID == gid {
+			entry.mu.Unlock()
+			return nil
+		}
+		if entry.booting {
+			done := entry.done
+			entry.mu.Unlock()
+			<-done
+
+			entry.mu.Lock()
+			ready := entry.ready.Load()
+			err := entry.lastErr
+			entry.mu.Unlock()
+			if ready {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		entry.booting = true
+		entry.ownerGID = gid
+		done := make(chan struct{})
+		entry.done = done
+		entry.lastErr = nil
+		entry.mu.Unlock()
+
+		err := a.runDeferredInit(entry)
+
+		entry.mu.Lock()
+		entry.lastErr = err
+		entry.booting = false
+		entry.ownerGID = 0
+		if err == nil {
+			entry.ready.Store(true)
+		}
+		close(done)
+		entry.mu.Unlock()
+		return err
 	}
+}
+
+func (a *application) runDeferredInit(entry *deferredEntry) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(error); ok {
+				err = fmt.Errorf("[GoFast] deferred provider %T failed: %w", entry.provider, e)
+			} else {
+				err = fmt.Errorf("[GoFast] deferred provider %T failed: %v", entry.provider, r)
+			}
+		}
+	}()
+
+	entry.mu.Lock()
+	needRegister := !entry.registered
+	entry.mu.Unlock()
+
+	if needRegister {
+		entry.provider.Register(a)
+		entry.mu.Lock()
+		entry.registered = true
+		entry.mu.Unlock()
+	}
+	if err := entry.provider.Boot(a); err != nil {
+		return fmt.Errorf("[GoFast] deferred provider %T boot failed: %w", entry.provider, err)
+	}
+
+	a.runDeferredLifecycleHooks(entry.provider)
+	return nil
 }
 
 // runDeferredLifecycleHooks 对延迟初始化的 Provider 执行可选接口检测。
 // 在 Provider 完成 Register+Boot 后由 bootDeferredIfNeeded 内部调用。
 func (a *application) runDeferredLifecycleHooks(p ServiceProvider) {
-	// DBMigrator（新 DB 接口）
 	if a.Bound("db") {
 		if m, ok := p.(DBMigrator); ok {
 			db := a.MustMake("db").(contracts.DB)
 			if err := m.MigrateDB(db); err != nil {
-				panic(fmt.Sprintf("[GoFast] deferred migrate (db) failed: %v", err))
+				panic(fmt.Errorf("[GoFast] deferred migrate provider %T (db) failed: %w", p, err))
 			}
 		}
 	}
-	// RouteRegistrar
 	if a.Bound("route") {
 		if rr, ok := p.(RouteRegistrar); ok {
 			r := a.MustMake("route").(contracts.Route)
@@ -232,12 +383,15 @@ func (a *application) runDeferredLifecycleHooks(p ServiceProvider) {
 }
 
 // Make 解析服务。若 key 属于延迟 Provider，则先触发其初始化。
+// 延迟 Provider 初始化失败时返回错误而不 panic；MustMake 才将错误转为 panic。
 func (a *application) Make(key string) (any, error) {
-	a.bootDeferredIfNeeded(key)
+	if err := a.bootDeferredIfNeeded(key); err != nil {
+		return nil, err
+	}
 	return a.container.Make(key)
 }
 
-// MustMake 解析服务，失败时 panic。覆写以确保走 application.Make 的延迟逻辑。
+// MustMake 解析服务，失败时 panic。
 func (a *application) MustMake(key string) any {
 	v, err := a.Make(key)
 	if err != nil {
@@ -248,22 +402,27 @@ func (a *application) MustMake(key string) any {
 
 // Bound 检查 key 是否已绑定或由延迟 Provider 声明。
 func (a *application) Bound(key string) bool {
-	a.mu.Lock()
-	_, deferred := a.deferredMap[key]
-	a.mu.Unlock()
-	if deferred {
-		return true
+	table := a.deferredMap.Load()
+	if table != nil {
+		if _, deferred := (*table)[key]; deferred {
+			return true
+		}
 	}
 	return a.container.Bound(key)
 }
 
-// Flush 清空所有绑定与延迟加载映射（测试用），并重置引导状态。
+// Flush 清空所有绑定与延迟加载映射（测试用），并重置引导与关闭状态。
 func (a *application) Flush() {
 	a.mu.Lock()
-	a.deferredMap = make(map[string]*deferredEntry)
+	empty := map[string]*deferredEntry{}
+	a.deferredMap.Store(&empty)
+	a.bootOK.Store(false)
+	a.booting = false
+	a.bootErr = nil
+	a.shutdownComplete = false
+	a.shuttingDown = false
 	a.mu.Unlock()
 	a.container.Flush()
-	a.booted.Store(false)
 }
 
 func (a *application) BasePath(path ...string) string {
@@ -286,25 +445,67 @@ func (a *application) Version() string {
 }
 
 func (a *application) IsBooted() bool {
-	return a.booted.Load()
+	return a.bootOK.Load()
 }
 
 func (a *application) OnShutdown(hook func()) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	if a.shutdownComplete {
+		a.mu.Unlock()
+		hook()
+		return
+	}
 	a.shutdownHooks = append(a.shutdownHooks, hook)
+	a.mu.Unlock()
 }
 
 func (a *application) Shutdown() {
+	gid := goroutineID()
+
 	a.mu.Lock()
+	if a.shutdownComplete {
+		a.mu.Unlock()
+		return
+	}
+	if a.shuttingDown {
+		if a.shutdownGID == gid {
+			// 某个关闭钩子（或钩子触发的回调）重入 Shutdown，直接返回避免死锁
+			a.mu.Unlock()
+			return
+		}
+		done := a.shutdownDone
+		a.mu.Unlock()
+		<-done
+		return
+	}
+
+	a.shuttingDown = true
+	a.shutdownGID = gid
+	done := make(chan struct{})
+	a.shutdownDone = done
 	hooks := make([]func(), len(a.shutdownHooks))
 	copy(hooks, a.shutdownHooks)
+	a.shutdownHooks = nil
 	a.mu.Unlock()
 
-	// 按注册逆序执行
+	// 按注册逆序执行；单个 hook panic 不影响其余清理钩子
 	for i := len(hooks) - 1; i >= 0; i-- {
-		hooks[i]()
+		func(h func()) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "[GoFast] shutdown hook panic: %v\n", r)
+				}
+			}()
+			h()
+		}(hooks[i])
 	}
+
+	a.mu.Lock()
+	a.shuttingDown = false
+	a.shutdownComplete = true
+	a.shutdownGID = 0
+	close(done)
+	a.mu.Unlock()
 }
 
 // ── 类型化服务快捷访问 ────────────────────────────────────────────────
